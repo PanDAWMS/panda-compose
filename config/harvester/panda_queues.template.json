@@ -29,6 +29,7 @@
       "outputBaseDir": "/tmp/harvester_output",
       "rseBaseDir": "/tmp/rucio_rse",
       "pandaCacheBase": "http://panda-server:80/cache",
+      "workerNetwork": "",
       "mountRucioConfig": true
     },
     "workerMaker": {
