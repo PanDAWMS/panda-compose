@@ -54,6 +54,7 @@ Queue config example:
 import hashlib
 import os
 import shlex
+import socket
 import stat
 import tarfile
 import tempfile
@@ -391,41 +392,26 @@ class DockerSubmitter(PluginBase):
                     rse_mount_desc = f"rse_mount=disabled ({self.rseBaseDir} not present)"
                 # mount the rucio client config so the in-container snakemake
                 # (rucio storage plugin) can reach the Rucio server. Bind the
-                # host's real file path (compose mounts rucio-ci.cfg there).
+                # host's real file path: the docker daemon resolves bind
+                # sources in the host namespace, where the container's
+                # /opt/rucio/etc/rucio.cfg is not a usable path. Ask the
+                # daemon for this container's own mounts and take the Source
+                # of the entry bound at RUCIO_CONFIG — the daemon reports the
+                # host-absolute path, unlike /proc/self/mountinfo whose root
+                # field is relative to the source filesystem (e.g. it shows
+                # /agent/x for /home/agent/x when /home is its own mount).
                 rucio_cfg = os.environ.get("RUCIO_CONFIG", "/opt/rucio/etc/rucio.cfg")
-                # /opt/rucio/etc/rucio.cfg inside the harvester container is a
-                # bind mount of the host file, but the docker daemon (host
-                # namespace) sees that container path as a directory — so
-                # resolve the host source from /proc/self/mountinfo and bind
-                # the real file. Fall back to the compose-provided read-only
-                # bind of ./config/rucio (docker-compose.yml mounts it at
-                # /config/rucio), resolving its host source the same way —
-                # this keeps the plugin free of checkout-location assumptions.
                 host_rucio_cfg = None
-                fallback_rucio_cfg = None
                 try:
-                    with open("/proc/self/mountinfo") as mf:
-                        for line in mf:
-                            # mountinfo: id parent major:minor root mountpoint opts...
-                            # root (index 3) is the host-side path of the bind
-                            parts = line.split()
-                            if len(parts) <= 9:
-                                continue
-                            if parts[4] == rucio_cfg:
-                                host_rucio_cfg = parts[3]
-                            elif parts[4] == "/config/rucio":
-                                # directory bind of ./config/rucio; the file
-                                # sits at its root on the host
-                                fallback_rucio_cfg = parts[3] + "/rucio-ci.cfg"
-                except OSError as exc:
-                    wLog.debug(f"could not parse /proc/self/mountinfo: {exc}")
-                if not host_rucio_cfg:
-                    host_rucio_cfg = fallback_rucio_cfg
-                    if host_rucio_cfg:
-                        wLog.debug(
-                            "RUCIO_CONFIG not found in mountinfo; "
-                            f"falling back to /config/rucio bind source {host_rucio_cfg}"
-                        )
+                    own_mounts = client.containers.get(socket.gethostname()).attrs[
+                        "Mounts"
+                    ]
+                    for mount in own_mounts:
+                        if mount.get("Destination") == rucio_cfg:
+                            host_rucio_cfg = mount.get("Source")
+                            break
+                except Exception as exc:
+                    wLog.debug(f"could not query own mounts from the daemon: {exc}")
                 if not host_rucio_cfg:
                     err = (
                         "could not resolve the host path of the rucio client "
