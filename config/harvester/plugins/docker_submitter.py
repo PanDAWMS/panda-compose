@@ -461,6 +461,10 @@ class DockerSubmitter(PluginBase):
                                 host_rucio_cfg = mount.get("Source")
                                 break
                     if host_rucio_cfg:
+                        # Invariant: the worker's RUCIO_CONFIG must equal the
+                        # bind target — the same `rucio_cfg` value is used for
+                        # both, so the env var can never point at a path that
+                        # was not mounted.
                         volumes[host_rucio_cfg] = {
                             "bind": rucio_cfg,
                             "mode": "ro",
