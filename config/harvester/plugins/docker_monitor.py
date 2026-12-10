@@ -73,11 +73,18 @@ class DockerMonitor(PluginBase):
                 if new_status in (WorkSpec.ST_finished, WorkSpec.ST_failed):
                     try:
                         # capture container stdout/stderr before removal so
-                        # failed jobs are diagnosable from the harvester log
+                        # failed jobs are diagnosable from the harvester log.
+                        # Only failed containers dump at WARNING; successful
+                        # ones log at DEBUG — a 200-line INFO dump per job
+                        # would flood the harvester log.
                         try:
                             clog = container.logs(stdout=True, stderr=True, tail=200)
                             text = clog.decode(errors="replace") if isinstance(clog, bytes) else str(clog)
-                            wLog.info(f"container id={workSpec.batchID[:12]} exit={exit_code} logs:\n{text}")
+                            log_msg = f"container id={workSpec.batchID[:12]} exit={exit_code} logs:\n{text}"
+                            if new_status == WorkSpec.ST_failed:
+                                wLog.warning(log_msg)
+                            else:
+                                wLog.debug(log_msg)
                         except Exception as log_exc:
                             wLog.warning(f"could not read logs of {workSpec.batchID[:12]}: {log_exc}")
                         container.remove(force=True)
