@@ -92,8 +92,12 @@ class DockerSubmitter(PluginBase):
         # also be mounted into the harvester container at the same path so that
         # RucioStager can read the files back.
         self.outputBaseDir = "/tmp/harvester_output"
-        # Host-side directory that holds the MOCK-POSIX RSE bytes. Bind-mounted
-        # RO into the worker container so the input LFNs (as symlinks) resolve.
+        # Host-side directory holding the MOCK-POSIX RSE bytes. Bind-mounted
+        # into the worker at the same path (rw) when present: input LFNs
+        # (staged in as symlinks) resolve, and the in-worker rucio storage
+        # plugin writes its uploads directly into the RSE over the 'file://'
+        # protocol, which needs write access. Skipped when the directory does
+        # not exist, so a plain install without Rucio still works.
         self.rseBaseDir = "/tmp/rucio_rse"
         # Base URL of the PanDA cache (httpd Alias /cache/ -> pandacache/).
         # Used to fetch the prun sandbox referenced by the job's "-a <name>"
