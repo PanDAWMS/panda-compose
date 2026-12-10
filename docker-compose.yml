@@ -469,6 +469,8 @@ services:
       # 'ping' is not in the default endpoint list, and the healthcheck
       # below uses it.
       RUCIO_CFG_API_ENDPOINTS: accounts,dids,rses,scopes,replicas,auth,config,credentials,identities,meta_conventions,rules,subscriptions,ping
+    ports:
+      - "25081:80"    # host access for local clients (snakemake rucio plugin)
     volumes:
       - /tmp/rucio_rse:/tmp/rucio_rse
     healthcheck:

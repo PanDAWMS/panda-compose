@@ -54,6 +54,7 @@ Queue config example:
 import hashlib
 import os
 import shlex
+import socket
 import stat
 import tarfile
 import tempfile
@@ -91,14 +92,33 @@ class DockerSubmitter(PluginBase):
         # also be mounted into the harvester container at the same path so that
         # RucioStager can read the files back.
         self.outputBaseDir = "/tmp/harvester_output"
-        # Host-side directory that holds the MOCK-POSIX RSE bytes. Bind-mounted
-        # RO into the worker container so the input LFNs (as symlinks) resolve.
+        # Host-side directory holding the MOCK-POSIX RSE bytes. Bind-mounted
+        # into the worker at the same path (rw) when present: input LFNs
+        # (staged in as symlinks) resolve, and the in-worker rucio storage
+        # plugin writes its uploads directly into the RSE over the 'file://'
+        # protocol, which needs write access. Skipped when the directory does
+        # not exist, so a plain install without Rucio still works.
         self.rseBaseDir = "/tmp/rucio_rse"
         # Base URL of the PanDA cache (httpd Alias /cache/ -> pandacache/).
         # Used to fetch the prun sandbox referenced by the job's "-a <name>"
         # jobPars entry. Must be a URL reachable from the harvester container;
         # the default follows the compose-internal panda-server hostname.
         self.pandaCacheBase = "http://panda-server:80/cache"
+        # Docker network the worker containers join, so compose-internal
+        # hostnames (e.g. 'rucio' in the rucio client config) resolve inside
+        # the worker. Empty (default): attach workers to one of this
+        # container's own networks (resolved via the docker daemon), which is
+        # correct regardless of how the compose project was named (-p, a
+        # compose 'name:', or the checkout directory name). Set explicitly
+        # (e.g. 'bridge' for the docker default) to override.
+        self.workerNetwork = ""
+        # Bind the rucio client config into workers. Only jobs that talk to
+        # Rucio themselves (e.g. a snakemake worker using the rucio storage
+        # plugin) need it — stage-out is done by the in-harvester RucioStager
+        # with its own config. Set to False on queues that never run such
+        # jobs; resolution failures warn and skip the mount rather than
+        # failing the worker.
+        self.mountRucioConfig = True
         PluginBase.__init__(self, **kwarg)
 
     def _resolve_image(self, job, wLog):
@@ -184,8 +204,9 @@ class DockerSubmitter(PluginBase):
             if os.path.lexists(dst):
                 try:
                     os.remove(dst)
-                except OSError:
-                    pass
+                except OSError as exc:
+                    # stale symlink from a previous worker run — safe to replace
+                    wLog.debug(f"could not remove stale {dst}: {exc}")
             try:
                 os.symlink(src, dst)
                 wLog.debug(f"staged input {scope}:{lfn} -> {dst} (via symlink to {src})")
@@ -352,6 +373,21 @@ class DockerSubmitter(PluginBase):
             tmpLog.error(err)
             return [(False, err)] * len(workspec_list)
 
+        # Inspect this container once: its Mounts give the host-side sources
+        # of our own binds (the daemon reports host-absolute paths, which is
+        # what new bind mounts need), and its Networks give the compose
+        # network to attach workers to. Absent/failed inspect degrades
+        # gracefully below (no rucio config mount, default docker network).
+        own_attrs = None
+        try:
+            own_attrs = client.containers.get(socket.gethostname()).attrs
+        except Exception as exc:
+            tmpLog.warning(
+                f"could not inspect this container via the daemon: {exc}; "
+                "workers will start without the rucio config mount and on "
+                "the default docker network"
+            )
+
         retList = []
         for workSpec in workspec_list:
             wLog = self.make_logger(baseLogger, f"workerID={workSpec.workerID}", method_name="submit_workers")
@@ -392,13 +428,79 @@ class DockerSubmitter(PluginBase):
                     worker_output_host: {"bind": "/output", "mode": "rw"},
                 }
                 if os.path.isdir(self.rseBaseDir):
-                    volumes[self.rseBaseDir] = {"bind": self.rseBaseDir, "mode": "ro"}
-                    rse_mount_desc = f"rse_mount={self.rseBaseDir}:{self.rseBaseDir}:ro"
+                    volumes[self.rseBaseDir] = {"bind": self.rseBaseDir, "mode": "rw"}
+                    rse_mount_desc = f"rse_mount={self.rseBaseDir}:{self.rseBaseDir}:rw"
                 else:
                     rse_mount_desc = f"rse_mount=disabled ({self.rseBaseDir} not present)"
+                # Resolve the network to attach the worker to. Default: one of
+                # this container's own networks — workers then sit next to the
+                # harvester on the compose network, so compose-internal
+                # hostnames (e.g. 'rucio') resolve inside the worker, and the
+                # setup stays correct under -p/--project-name, a compose
+                # 'name:', or a directory-derived project name. The
+                # workerNetwork queue-config key overrides (e.g. '' for the
+                # default docker network); if the inspect failed, fall back to
+                # the docker default (workers can still resolve via any
+                # host-published ports).
+                network = self.workerNetwork or "bridge"
+                if not self.workerNetwork and own_attrs:
+                    own_networks = list(own_attrs["NetworkSettings"]["Networks"])
+                    if own_networks:
+                        network = own_networks[0]
+                        if len(own_networks) > 1:
+                            wLog.warning(
+                                f"this container is attached to multiple networks "
+                                f"{own_networks}; attaching workers to {network}"
+                            )
+                network_desc = f"network={network}"
+
+                # Optionally bind the rucio client config so in-container jobs
+                # that talk to Rucio themselves (e.g. snakemake with the rucio
+                # storage plugin) can reach the server. The docker daemon
+                # resolves bind sources in the host namespace, where the
+                # container's /opt/rucio/etc/rucio.cfg is not a usable path,
+                # so take the Source of our own mount entry bound at
+                # RUCIO_CONFIG — the daemon reports the host-absolute path.
+                # Only jobs that use Rucio need this (stage-out runs in the
+                # harvester via RucioStager), so a resolution failure warns
+                # and skips the mount instead of failing the worker; the
+                # affected job then fails in-container with rucio's
+                # missing-config error, with this warning as the breadcrumb.
+                # Queues that never run rucio-touching jobs can turn the mount
+                # off entirely via mountRucioConfig.
+                worker_env = {}
+                rucio_mount_desc = "rucio_mount=disabled (mountRucioConfig off)"
+                if self.mountRucioConfig:
+                    rucio_cfg = os.environ.get("RUCIO_CONFIG", "/opt/rucio/etc/rucio.cfg")
+                    host_rucio_cfg = None
+                    if own_attrs:
+                        for mount in own_attrs.get("Mounts", []):
+                            if mount.get("Destination") == rucio_cfg:
+                                host_rucio_cfg = mount.get("Source")
+                                break
+                    if host_rucio_cfg:
+                        # Invariant: the worker's RUCIO_CONFIG must equal the
+                        # bind target — the same `rucio_cfg` value is used for
+                        # both, so the env var can never point at a path that
+                        # was not mounted.
+                        volumes[host_rucio_cfg] = {
+                            "bind": rucio_cfg,
+                            "mode": "ro",
+                        }
+                        worker_env["RUCIO_HOME"] = os.environ.get("RUCIO_HOME", "/opt/rucio")
+                        worker_env["RUCIO_CONFIG"] = rucio_cfg
+                        rucio_mount_desc = f"rucio_cfg={host_rucio_cfg}"
+                    else:
+                        wLog.warning(
+                            f"could not resolve the host path of the rucio client "
+                            f"config (RUCIO_CONFIG={rucio_cfg}); starting the worker "
+                            "without it — jobs that talk to Rucio will fail in-container"
+                        )
+                        rucio_mount_desc = "rucio_mount=skipped (resolution failed)"
                 wLog.debug(
                     f"running container image={image} command={command} "
-                    f"output_mount={worker_output_host}:/output {rse_mount_desc}"
+                    f"output_mount={worker_output_host}:/output {rse_mount_desc} "
+                    f"{rucio_mount_desc} {network_desc}"
                 )
 
                 container = client.containers.run(
@@ -409,6 +511,8 @@ class DockerSubmitter(PluginBase):
                     remove=False,
                     volumes=volumes,
                     working_dir="/output",
+                    network=network,
+                    environment=worker_env,
                 )
                 workSpec.batchID = container.id
                 wLog.debug(f"started container id={container.id[:12]}")

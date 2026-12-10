@@ -75,6 +75,19 @@ as Docker containers on the host Docker daemon. The default container image is
 `alpine:latest`; override per job with `--container IMAGE`, or for all jobs on a
 queue with the `PANDA_WORKER_IMAGE` environment variable (see `.env.example`).
 
+The submitter block in `config/harvester/panda_queues.template.json` exposes further
+knobs (concrete queues inherit them via `templateQueueName`):
+
+- `workerNetwork` — Docker network the worker containers join so compose-internal
+  hostnames (e.g. `rucio`) resolve inside the worker. Empty (default): attach
+  workers to one of the harvester container's own networks, which is correct
+  regardless of how the compose project was named. Set e.g. `bridge` to override.
+- `mountRucioConfig` — bind the Rucio client config into workers for jobs that talk
+  to Rucio themselves (e.g. a snakemake worker using the rucio storage plugin).
+  Stage-out does not need it (it runs in the harvester via `RucioStager`), so
+  `false` is fine for queues that never run such jobs; if resolution fails, the
+  mount is skipped with a warning instead of failing the worker.
+
 ## Relation to panda-k8s
 
 This repository intentionally reuses the same container images and environment variable
