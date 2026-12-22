@@ -99,7 +99,7 @@ runs:
         set -euo pipefail
         pc_dir="$(cd "$GITHUB_WORKSPACE/$PC_PATH" && pwd)"
         cp "$pc_dir/.env.example" "$pc_dir/.env"
-        # Passed through env, not ${{ }} interpolation, so values containing
+        # Passed through env, not expression interpolation, so values containing
         # quotes (e.g. JSON) survive intact.
         if [[ -n "$ENV_OVERRIDES" ]]; then
           printf '%s\n' "$ENV_OVERRIDES" >> "$pc_dir/.env"
