@@ -9,9 +9,18 @@ branding:
   color: 'blue'
 
 inputs:
+  repository:
+    description: 'owner/repo of panda-compose to check out (e.g. a fork)'
+    default: 'PanDAWMS/panda-compose'
   ref:
-    description: 'Git ref (branch, tag, SHA) of PanDAWMS/panda-compose to check out'
+    description: 'Git ref (branch, tag, SHA) of panda-compose to check out'
     default: 'main'
+  path:
+    description: >
+      Workspace-relative directory to check panda-compose out into. Set it to
+      'panda-compose' when an extra compose file refers to sibling checkouts
+      (e.g. ../my-repo) relative to the panda-compose project directory.
+    default: '__panda_compose__'
   timeout:
     description: 'Seconds to wait for the PanDA server to become healthy'
     default: '300'
@@ -27,6 +36,32 @@ inputs:
       the stack starts. Use this to override default passwords or other
       variables consumed by the compose file or containers.
     default: ''
+  compose-files:
+    description: >
+      Newline- or space-separated list of additional compose files
+      (workspace-relative or absolute) merged after panda-compose's own
+      docker-compose.yml. The panda-compose checkout stays the project
+      directory, so relative paths in these files resolve against it.
+    default: ''
+  infra-services:
+    description: >
+      Additional services (e.g. from compose-files) started together with
+      postgres and activemq in the first stage and required to be stably
+      healthy before PanDA server and Rucio start.
+    default: ''
+  rucio-scopes:
+    description: 'Space-separated Rucio scopes to create for the MOCK-POSIX RSE'
+    default: 'user.alice mock'
+  rucio-rses:
+    description: >
+      Newline-separated list of additional RSEs to bootstrap, one per line as
+      'RSE_NAME: scope1 scope2'. All RSEs share the /tmp/rucio_rse/ prefix.
+    default: ''
+  rucio-client-config:
+    description: >
+      Write a host-side rucio.cfg pointing at the stack's Rucio server and
+      export RUCIO_CONFIG, so rucio clients on the runner work out of the box.
+    default: 'true'
 
 outputs:
   panda-url:
@@ -35,34 +70,79 @@ outputs:
   panda-url-ssl:
     description: 'URL for SSL PanDA REST API (same as HTTP in the dev stack)'
     value: 'http://localhost:25080/server/panda'
+  rucio-url:
+    description: 'HTTP URL of the Rucio server'
+    value: 'http://localhost:25081'
+  compose-dir:
+    description: 'Absolute path of the panda-compose checkout'
+    value: ${{ steps.configure.outputs.compose-dir }}
 
 runs:
   using: 'composite'
   steps:
-    - name: Check out PanDAWMS/panda-compose
+    - name: Check out panda-compose
       uses: actions/checkout@v7
       with:
-        repository: PanDAWMS/panda-compose
+        repository: ${{ inputs.repository }}
         ref: ${{ inputs.ref }}
-        path: __panda_compose__
+        path: ${{ inputs.path }}
 
     - name: Configure environment
+      id: configure
       shell: bash
+      env:
+        PC_PATH: ${{ inputs.path }}
+        PC_PROJECT: ${{ inputs.project-name }}
+        ENV_OVERRIDES: ${{ inputs.env-overrides }}
+        COMPOSE_FILES: ${{ inputs.compose-files }}
       run: |
-        cp __panda_compose__/.env.example __panda_compose__/.env
-        if [[ -n "${{ inputs.env-overrides }}" ]]; then
-          printf '%s\n' "${{ inputs.env-overrides }}" >> __panda_compose__/.env
+        set -euo pipefail
+        pc_dir="$(cd "$GITHUB_WORKSPACE/$PC_PATH" && pwd)"
+        cp "$pc_dir/.env.example" "$pc_dir/.env"
+        # Passed through env, not ${{ }} interpolation, so values containing
+        # quotes (e.g. JSON) survive intact.
+        if [[ -n "$ENV_OVERRIDES" ]]; then
+          printf '%s\n' "$ENV_OVERRIDES" >> "$pc_dir/.env"
         fi
 
-    - name: Start PanDA stack
-      shell: bash
-      run: |
-        compose() {
-          docker compose \
-            -f __panda_compose__/docker-compose.yml \
-            -p "${{ inputs.project-name }}" "$@"
-        }
+        # panda-compose's file comes first so its directory is the project
+        # directory (and its .env is the one compose reads).
+        compose_file="$pc_dir/docker-compose.yml"
+        for f in $COMPOSE_FILES; do
+          [[ "$f" = /* ]] || f="$GITHUB_WORKSPACE/$f"
+          [[ -f "$f" ]] || { echo "ERROR: compose file not found: $f" >&2; exit 1; }
+          compose_file="$compose_file:$f"
+        done
 
+        # The Rucio server and harvester bind-mount this directory. Create it
+        # world-writable up front; if the docker daemon creates it, it is
+        # root-owned and posix uploads fail (KeyError 'prefix').
+        if ! { mkdir -p /tmp/rucio_rse && chmod 777 /tmp/rucio_rse; } 2>/dev/null; then
+          sudo -n mkdir -p /tmp/rucio_rse && sudo -n chmod 777 /tmp/rucio_rse
+        fi
+
+        # Exported so that later steps (and the logs/down sub-actions) can
+        # run plain `docker compose ...` against the same merged stack.
+        {
+          echo "PANDA_COMPOSE_DIR=$pc_dir"
+          echo "PANDA_COMPOSE_PROJECT=$PC_PROJECT"
+          echo "COMPOSE_FILE=$compose_file"
+          echo "COMPOSE_PROJECT_NAME=$PC_PROJECT"
+        } >> "$GITHUB_ENV"
+        {
+          echo "compose-dir=$pc_dir"
+          echo "compose-file=$compose_file"
+        } >> "$GITHUB_OUTPUT"
+
+    - name: Start infrastructure
+      shell: bash
+      env:
+        COMPOSE_FILE: ${{ steps.configure.outputs.compose-file }}
+        COMPOSE_PROJECT_NAME: ${{ inputs.project-name }}
+        PANDA_COMPOSE_DIR: ${{ steps.configure.outputs.compose-dir }}
+        INFRA_SERVICES: ${{ inputs.infra-services }}
+      run: |
+        set -euo pipefail
         # Bring up the base services first and let Postgres complete its
         # first-run initialization in isolation. On a fresh CI volume the
         # image runs initdb + panda_db_init.sh and restarts the container
@@ -71,62 +151,84 @@ runs:
         # dependents via depends_on: service_healthy at the same time races
         # this and intermittently aborts with
         # 'dependency failed to start: container ...-postgres-1 is unhealthy'.
-        compose up -d postgres activemq
+        # shellcheck disable=SC2086
+        docker compose up -d postgres activemq $INFRA_SERVICES
 
-        pg="$(compose ps -q postgres)"
-        if [ -z "$pg" ]; then
-          echo "ERROR: could not find postgres container for project '${{ inputs.project-name }}'" >&2
-          compose ps || true
-          exit 1
-        fi
-        echo "Waiting for Postgres to settle into a stable healthy state..."
-        stable=0
-        for _ in $(seq 1 60); do
-          status=$(docker inspect --format '{{.State.Health.Status}}' "$pg" 2>/dev/null || echo starting)
-          restarts=$(docker inspect --format '{{.RestartCount}}' "$pg" 2>/dev/null || echo 0)
-          echo "  postgres health=$status restarts=$restarts"
-          if [ "$status" = healthy ]; then
-            # Require two consecutive healthy reads so we don't catch it
-            # right before the init restart.
-            stable=$((stable + 1))
-            [ "$stable" -ge 2 ] && break
-          else
-            stable=0
+        # Require two consecutive healthy reads so we don't catch a container
+        # right before its init restart. Services without a healthcheck only
+        # need to be running.
+        wait_stable() {
+          local service=$1 cid status restarts stable=0
+          cid="$(docker compose ps -q "$service")"
+          if [ -z "$cid" ]; then
+            echo "ERROR: could not find $service container for project '$COMPOSE_PROJECT_NAME'" >&2
+            docker compose ps || true
+            exit 1
           fi
-          sleep 5
-        done
-        if [ "$stable" -lt 2 ]; then
-          echo "ERROR: Postgres did not reach a stable healthy state" >&2
-          docker logs "$pg" 2>&1 | tail -n 80 || true
+          echo "Waiting for $service to settle into a stable healthy state..."
+          for _ in $(seq 1 60); do
+            status=$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$cid" 2>/dev/null || echo starting)
+            restarts=$(docker inspect --format '{{.RestartCount}}' "$cid" 2>/dev/null || echo 0)
+            echo "  $service health=$status restarts=$restarts"
+            if [ "$status" = healthy ] || [ "$status" = running ]; then
+              stable=$((stable + 1))
+              [ "$stable" -ge 2 ] && return 0
+            else
+              stable=0
+            fi
+            sleep 5
+          done
+          echo "ERROR: $service did not reach a stable healthy state" >&2
+          docker logs "$cid" 2>&1 | tail -n 80 || true
           exit 1
-        fi
+        }
+        for service in postgres $INFRA_SERVICES; do
+          wait_stable "$service"
+        done
 
-        # Postgres is stable; bring up the rest. Dependents' health
-        # conditions are already satisfied, so there is no startup race.
-        compose up -d
+    - name: Start PanDA server and Rucio
+      shell: bash
+      env:
+        COMPOSE_FILE: ${{ steps.configure.outputs.compose-file }}
+        COMPOSE_PROJECT_NAME: ${{ inputs.project-name }}
+        PANDA_COMPOSE_DIR: ${{ steps.configure.outputs.compose-dir }}
+      run: |
+        set -euo pipefail
+        # Harvester (and anything from compose-files that stages data) is
+        # held back until Rucio is bootstrapped, so its RSEs and scopes
+        # exist before the first client asks for them.
+        docker compose up -d panda-server rucio
 
     - name: Wait for PanDA server
       shell: bash
+      env:
+        COMPOSE_FILE: ${{ steps.configure.outputs.compose-file }}
+        COMPOSE_PROJECT_NAME: ${{ inputs.project-name }}
+        PANDA_COMPOSE_DIR: ${{ steps.configure.outputs.compose-dir }}
+        PANDA_TIMEOUT: ${{ inputs.timeout }}
       run: |
-        if ! __panda_compose__/scripts/healthcheck.sh ${{ inputs.timeout }}; then
+        if ! "$PANDA_COMPOSE_DIR/scripts/healthcheck.sh" "$PANDA_TIMEOUT"; then
           echo "::group::Post-mortem: docker compose ps"
-          docker compose \
-            -f __panda_compose__/docker-compose.yml \
-            -p ${{ inputs.project-name }} ps || true
+          docker compose ps || true
           echo "::endgroup::"
           echo "::group::Post-mortem: all service logs"
-          docker compose \
-            -f __panda_compose__/docker-compose.yml \
-            -p ${{ inputs.project-name }} logs --tail 500 || true
+          docker compose logs --tail 500 || true
           echo "::endgroup::"
           exit 1
         fi
 
     - name: Bootstrap Rucio
       shell: bash
+      env:
+        COMPOSE_FILE: ${{ steps.configure.outputs.compose-file }}
+        COMPOSE_PROJECT_NAME: ${{ inputs.project-name }}
+        PANDA_COMPOSE_DIR: ${{ steps.configure.outputs.compose-dir }}
+        RUCIO_SCOPES: ${{ inputs.rucio-scopes }}
+        RUCIO_RSES: ${{ inputs.rucio-rses }}
       run: |
+        set -euo pipefail
         echo "Waiting for the Rucio server to become healthy..."
-        rucio_container="${{ inputs.project-name }}-rucio-1"
+        rucio_container="$COMPOSE_PROJECT_NAME-rucio-1"
         for _ in $(seq 1 60); do
           status=$(docker inspect --format '{{.State.Health.Status}}' "$rucio_container" 2>/dev/null || echo starting)
           echo "  rucio health=$status"
@@ -138,13 +240,55 @@ runs:
           docker logs "$rucio_container" 2>&1 | tail -n 80 || true
           exit 1
         fi
-        __panda_compose__/scripts/bootstrap-rucio.sh "$rucio_container"
+
+        # Honour RUCIO_USERNAME/RUCIO_PASSWORD overrides from .env.
+        env_value() { sed -n "s/^$1=//p" "$PANDA_COMPOSE_DIR/.env" | tail -n 1; }
+        RUCIO_USERNAME="$(env_value RUCIO_USERNAME)"
+        RUCIO_PASSWORD="$(env_value RUCIO_PASSWORD)"
+        export RUCIO_USERNAME="${RUCIO_USERNAME:-ddmlab}"
+        export RUCIO_PASSWORD="${RUCIO_PASSWORD:-secret}"
+
+        RSE_NAME=MOCK-POSIX SCOPES="$RUCIO_SCOPES" \
+          "$PANDA_COMPOSE_DIR/scripts/bootstrap-rucio.sh" "$rucio_container"
+        while IFS= read -r line; do
+          [[ -z "${line//[[:space:]]/}" ]] && continue
+          rse="$(echo "${line%%:*}" | xargs)"
+          scopes="$(echo "${line#*:}" | xargs)"
+          RSE_NAME="$rse" SCOPES="$scopes" \
+            "$PANDA_COMPOSE_DIR/scripts/bootstrap-rucio.sh" "$rucio_container"
+        done <<< "$RUCIO_RSES"
+
+    - name: Start remaining services
+      shell: bash
+      env:
+        COMPOSE_FILE: ${{ steps.configure.outputs.compose-file }}
+        COMPOSE_PROJECT_NAME: ${{ inputs.project-name }}
+        PANDA_COMPOSE_DIR: ${{ steps.configure.outputs.compose-dir }}
+      run: docker compose up -d
 
     - name: Export environment variables
       shell: bash
+      env:
+        COMPOSE_FILE: ${{ steps.configure.outputs.compose-file }}
+        COMPOSE_PROJECT_NAME: ${{ inputs.project-name }}
+        PANDA_COMPOSE_DIR: ${{ steps.configure.outputs.compose-dir }}
+        RUCIO_CLIENT_CONFIG: ${{ inputs.rucio-client-config }}
       run: |
-        echo "PANDA_URL=http://localhost:25080/server/panda"         >> "$GITHUB_ENV"
-        echo "PANDA_URL_SSL=http://localhost:25080/server/panda"     >> "$GITHUB_ENV"
-        echo "X509_USER_PROXY=/dev/null"                             >> "$GITHUB_ENV"
-        echo "PANDA_COMPOSE_PROJECT=${{ inputs.project-name }}"      >> "$GITHUB_ENV"
-        echo "PANDA_COMPOSE_DIR=__panda_compose__"                   >> "$GITHUB_ENV"
+        set -euo pipefail
+        {
+          echo "PANDA_URL=http://localhost:25080/server/panda"
+          echo "PANDA_URL_SSL=http://localhost:25080/server/panda"
+          echo "PANDACACHE_URL=http://localhost:25080/server/panda"
+          echo "X509_USER_PROXY=/dev/null"
+        } >> "$GITHUB_ENV"
+
+        if [[ "$RUCIO_CLIENT_CONFIG" == true ]]; then
+          rucio_dir="$RUNNER_TEMP/panda-compose-rucio"
+          mkdir -p "$rucio_dir/logs"
+          # Same client settings the harvester uses (config/rucio/rucio-ci.cfg),
+          # pointed at the host-published port.
+          sed -e 's|http://rucio:80|http://localhost:25081|' \
+              -e "s|^logdir = .*|logdir = $rucio_dir/logs|" \
+              "$PANDA_COMPOSE_DIR/config/rucio/rucio-ci.cfg" > "$rucio_dir/rucio.cfg"
+          echo "RUCIO_CONFIG=$rucio_dir/rucio.cfg" >> "$GITHUB_ENV"
+        fi

@@ -1,0 +1,12 @@
+# Extra compose file merged by the smoke test through the action's
+# compose-files input, standing in for a downstream project's own services
+# (e.g. BNLNPPS/swf-testbed). Started as an infra-services entry, so the
+# action must wait for its healthcheck before PanDA server and Rucio start.
+services:
+  ci-extra-infra:
+    image: busybox:latest
+    command: ["sleep", "infinity"]
+    healthcheck:
+      test: ["CMD", "true"]
+      interval: 2s
+      retries: 5
