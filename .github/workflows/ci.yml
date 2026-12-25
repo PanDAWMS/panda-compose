@@ -25,14 +25,33 @@ jobs:
       - name: Setup PanDA stack
         uses: ./
         with:
+          repository: ${{ github.repository }}
           ref: ${{ github.sha }}
           timeout: '300'
           # Override the queue-default worker image for the queue-default
           # test below: a small public image, deliberately different from
           # the per-job image used by the first integration test
           # (python:3.12-alpine), so each test proves its own path.
+          # CI_QUOTED_VALUE is unused by the stack; it checks that values
+          # containing quotes reach .env intact.
           env-overrides: |
             PANDA_WORKER_IMAGE=python:3.13-alpine
+            CI_QUOTED_VALUE={"key": "a b"}
+          compose-files: tests/ci/extra-compose.yml
+          infra-services: ci-extra-infra
+          rucio-rses: |
+            CI-EXTRA: mock
+
+      - name: Verify action configuration
+        run: |
+          set -euo pipefail
+          grep -qxF 'CI_QUOTED_VALUE={"key": "a b"}' "$PANDA_COMPOSE_DIR/.env" \
+            || { echo "ERROR: quoted env-override was mangled"; exit 1; }
+          # The extra compose file is part of the exported project, so plain
+          # `docker compose` sees its service.
+          docker compose ps --format '{{.Service}} {{.State}}' | tee services.txt
+          grep -qx 'ci-extra-infra running' services.txt \
+            || { echo "ERROR: service from compose-files is not running"; exit 1; }
 
       - name: Verify Harvester is running
         run: |
@@ -279,23 +298,25 @@ jobs:
           done
           echo "OK: outputs of both jobs are registered in Rucio"
 
+      - name: Verify Rucio bootstrap via host-side client config
+        run: |
+          set -euo pipefail
+          python -m pip install --quiet rucio-clients
+          python3 - <<'PY'
+          from rucio.client import Client
+          c = Client()
+          rses = {r["rse"] for r in c.list_rses()}
+          scopes = set(c.list_scopes())
+          print("rses:", sorted(rses))
+          print("scopes:", sorted(scopes))
+          assert {"MOCK-POSIX", "CI-EXTRA"} <= rses, rses
+          assert {"user.alice", "mock"} <= scopes, scopes
+          PY
+
       - name: Dump all service logs
         if: always()
-        env:
-          PANDA_COMPOSE_DIR: ${{ env.PANDA_COMPOSE_DIR || '__panda_compose__' }}
-          PANDA_COMPOSE_PROJECT: ${{ env.PANDA_COMPOSE_PROJECT || 'panda-compose' }}
-        run: |
-          echo "::group::docker compose ps"
-          docker compose -f "$PANDA_COMPOSE_DIR/docker-compose.yml" \
-            -p "$PANDA_COMPOSE_PROJECT" ps || true
-          echo "::endgroup::"
-          echo "::group::All service logs (tail 500 per service)"
-          docker compose -f "$PANDA_COMPOSE_DIR/docker-compose.yml" \
-            -p "$PANDA_COMPOSE_PROJECT" logs --tail 500 || true
-          echo "::endgroup::"
+        uses: ./logs
 
       - name: Tear down PanDA stack
         if: always()
-        run: |
-          docker compose -f $PANDA_COMPOSE_DIR/docker-compose.yml \
-            -p $PANDA_COMPOSE_PROJECT down -v
+        uses: ./down

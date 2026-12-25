@@ -23,10 +23,26 @@ Or pin to a specific release:
 
 | Input | Default | Description |
 |---|---|---|
-| `ref` | `main` | Git ref (branch, tag, SHA) of `PanDAWMS/panda-compose` to check out. Useful when you need a specific version of the stack config. |
+| `repository` | `PanDAWMS/panda-compose` | `owner/repo` of panda-compose to check out, e.g. a fork. |
+| `ref` | `main` | Git ref (branch, tag, SHA) of panda-compose to check out. Useful when you need a specific version of the stack config. |
+| `path` | `__panda_compose__` | Workspace-relative checkout directory. Use `panda-compose` when an extra compose file refers to sibling checkouts (`../my-repo`). |
 | `timeout` | `300` | Seconds to wait for the PanDA server to become healthy. |
 | `project-name` | `panda-compose` | Docker Compose project name. Determines container name prefixes (e.g. `panda-compose-panda-jedi-1`). Change only if the default conflicts with other services on the runner. |
-| `env-overrides` | `""` | Newline-separated `KEY=VALUE` pairs appended to `.env` before the stack starts. Use this to override environment-based settings such as default passwords; published host ports remain fixed by the compose file. |
+| `env-overrides` | `""` | Newline-separated `KEY=VALUE` pairs appended to `.env` before the stack starts. Use this to override environment-based settings such as default passwords, `PANDA_QUEUES` or `PANDA_WORKER_IMAGE`; published host ports remain fixed by the compose file. Values may contain quotes (e.g. JSON). |
+| `compose-files` | `""` | Additional compose files (workspace-relative or absolute, newline- or space-separated) merged after panda-compose's `docker-compose.yml`. The panda-compose checkout stays the project directory, so relative paths in these files resolve against it. |
+| `infra-services` | `""` | Additional services (typically from `compose-files`) started together with `postgres` and `activemq` and required to be stably healthy before PanDA server and Rucio start. |
+| `rucio-scopes` | `user.alice mock` | Scopes created for the `MOCK-POSIX` RSE. JEDI registers task outputs under `user.<nickname>`, so add e.g. `user.root` for tasks submitted as `root`. |
+| `rucio-rses` | `""` | Additional RSEs, one per line as `RSE_NAME: scope1 scope2`. |
+| `rucio-client-config` | `true` | Write a host-side `rucio.cfg` pointing at `http://localhost:25081` and export `RUCIO_CONFIG`. |
+
+## Startup order
+
+1. `postgres`, `activemq` and any `infra-services`; wait until each is stably healthy
+   (two consecutive healthy reads, which skips over the Postgres first-run restart).
+2. `panda-server` and `rucio` (plus their dependencies); wait for the PanDA server.
+3. Bootstrap Rucio: the `MOCK-POSIX` RSE with `rucio-scopes`, then each `rucio-rses` entry.
+4. Everything else (`harvester`, `idds`, services from `compose-files`), so
+   RSEs and scopes exist before any client that stages data starts.
 
 ## Outputs
 
@@ -34,6 +50,8 @@ Or pin to a specific release:
 |---|---|---|
 | `panda-url` | `http://localhost:25080/server/panda` | HTTP URL of the PanDA REST API |
 | `panda-url-ssl` | `http://localhost:25080/server/panda` | SSL URL (same as HTTP in the dev stack) |
+| `rucio-url` | `http://localhost:25081` | HTTP URL of the Rucio server |
+| `compose-dir` | absolute path | panda-compose checkout |
 
 ## Environment variables set
 
@@ -43,21 +61,36 @@ The action writes the following into `$GITHUB_ENV` so all subsequent steps see t
 |---|---|
 | `PANDA_URL` | `http://localhost:25080/server/panda` |
 | `PANDA_URL_SSL` | `http://localhost:25080/server/panda` |
+| `PANDACACHE_URL` | `http://localhost:25080/server/panda` |
 | `X509_USER_PROXY` | `/dev/null` (suppresses grid-proxy warnings) |
 | `PANDA_COMPOSE_PROJECT` | the `project-name` input value |
-| `PANDA_COMPOSE_DIR` | path to the checked-out `PanDAWMS/panda-compose` tree (`__panda_compose__`) |
+| `PANDA_COMPOSE_DIR` | absolute path of the panda-compose checkout |
+| `COMPOSE_PROJECT_NAME` | the `project-name` input value |
+| `COMPOSE_FILE` | panda-compose's `docker-compose.yml` plus any `compose-files` |
+| `RUCIO_CONFIG` | host-side `rucio.cfg` (unless `rucio-client-config: false`) |
 
-## Teardown
+Because `COMPOSE_FILE` and `COMPOSE_PROJECT_NAME` are exported, later steps can
+run plain `docker compose ps`, `docker compose logs harvester`, etc.
 
-Composite actions have no automatic `post:` step. Add a teardown step with `if: always()`:
+## Logs and teardown
+
+Composite actions have no automatic `post:` step. Use the `logs` and `down`
+sub-actions with `if: always()`:
 
 ```yaml
+- name: Dump PanDA logs
+  if: always()
+  uses: PanDAWMS/panda-compose/logs@main
+
 - name: Tear down PanDA stack
   if: always()
-  run: |
-    docker compose -f $PANDA_COMPOSE_DIR/docker-compose.yml \
-      -p $PANDA_COMPOSE_PROJECT down -v
+  uses: PanDAWMS/panda-compose/down@main
 ```
+
+`logs` prints `docker compose ps` and service logs (`tail` input, default 500),
+plus harvester plugin logs, its work table and harvester worker container logs
+(disable with `harvester-diagnostics: false`). `down` runs
+`docker compose down -v --remove-orphans`.
 
 ## Complete example
 
@@ -100,12 +133,44 @@ jobs:
           done
           [[ "$STATUS" == "finished" ]] || { echo "Timed out"; exit 1; }
 
+      - name: Dump PanDA logs
+        if: always()
+        uses: PanDAWMS/panda-compose/logs@main
+
       - name: Tear down PanDA stack
         if: always()
-        run: |
-          docker compose -f $PANDA_COMPOSE_DIR/docker-compose.yml \
-            -p $PANDA_COMPOSE_PROJECT down -v
+        uses: PanDAWMS/panda-compose/down@main
 ```
+
+## Running alongside your own services
+
+Merge your own compose file into the stack, have its infrastructure come up in
+the first stage, and provision the RSEs and scopes your services need before
+they start:
+
+```yaml
+- uses: actions/checkout@v4
+  with:
+    path: my-project
+
+- name: Setup PanDA
+  uses: PanDAWMS/panda-compose@main
+  with:
+    path: panda-compose              # so ../my-project resolves in my-project's compose file
+    compose-files: my-project/docker-compose.yml
+    infra-services: db my-activemq
+    rucio-scopes: user.alice user.root mock
+    rucio-rses: |
+      DAQ_DISK_3: group.daq
+    env-overrides: |
+      PANDA_QUEUES=PANDA_COMPOSE_LOCAL E1_BNL
+      PANDA_WORKER_IMAGE=my-worker:ci
+```
+
+Your services join the same compose project and default network as
+panda-compose's, so they reach `panda-server` and `rucio` by service name.
+Variables your compose file substitutes can be set with `env:` on the action
+step.
 
 ## Overriding configuration
 

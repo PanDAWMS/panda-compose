@@ -1,0 +1,58 @@
+name: 'Dump PanDA stack logs'
+description: >
+  Print docker compose logs, harvester internals and harvester worker
+  container logs of a stack started by PanDAWMS/panda-compose, for
+  post-mortem debugging. Use with `if: always()`.
+
+author: 'PanDAWMS'
+
+inputs:
+  tail:
+    description: 'Number of log lines to show per service'
+    default: '500'
+  harvester-diagnostics:
+    description: 'Also dump harvester plugin logs, its work table and worker container logs'
+    default: 'true'
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Dump service logs
+      shell: bash
+      env:
+        TAIL: ${{ inputs.tail }}
+        HARVESTER_DIAGNOSTICS: ${{ inputs.harvester-diagnostics }}
+      run: |
+        # Never fail: this runs after failures and must not mask them.
+        set +e
+        if [[ -z "${COMPOSE_FILE:-}" ]]; then
+          echo "COMPOSE_FILE is not set; was the PanDAWMS/panda-compose action run?"
+          exit 0
+        fi
+        project="${COMPOSE_PROJECT_NAME:-panda-compose}"
+
+        echo "::group::docker compose ps"
+        docker compose ps -a
+        echo "::endgroup::"
+        echo "::group::All service logs (tail $TAIL per service)"
+        docker compose logs --tail "$TAIL"
+        echo "::endgroup::"
+
+        [[ "$HARVESTER_DIAGNOSTICS" == true ]] || exit 0
+        harvester="$project-harvester-1"
+        echo "::group::Harvester plugin logs"
+        for log in job_fetcher submitter docker_submitter docker_monitor stager queue_config_mapper; do
+          echo "--- panda-$log.log ---"
+          docker exec "$harvester" tail -n 50 "/var/log/harvester/panda-$log.log" 2>/dev/null
+        done
+        echo "--- work_table ---"
+        docker exec "$harvester" python3 -c "import sqlite3;[print(r) for r in sqlite3.connect('/var/lib/panda/harvester.db').execute('SELECT workerID,status,nativeStatus,substr(batchID,1,12) FROM work_table ORDER BY workerID DESC LIMIT 20')]" 2>/dev/null
+        echo "::endgroup::"
+        echo "::group::Harvester worker containers"
+        docker ps -a --filter 'name=harvester-worker' --format 'table {{.Names}}\t{{.Status}}\t{{.Image}}'
+        for c in $(docker ps -aq --filter 'name=harvester-worker'); do
+          echo "--- $c ---"
+          docker logs --tail 200 "$c" 2>&1
+        done
+        echo "::endgroup::"
+        exit 0

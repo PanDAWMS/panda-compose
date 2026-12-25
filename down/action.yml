@@ -1,0 +1,18 @@
+name: 'Tear down PanDA stack'
+description: >
+  Stop a stack started by PanDAWMS/panda-compose and remove its containers
+  and volumes. Use with `if: always()`.
+
+author: 'PanDAWMS'
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Docker Compose down
+      shell: bash
+      run: |
+        if [[ -z "${COMPOSE_FILE:-}" ]]; then
+          echo "COMPOSE_FILE is not set; was the PanDAWMS/panda-compose action run?"
+          exit 0
+        fi
+        docker compose down -v --remove-orphans
